@@ -447,6 +447,7 @@ function patchWorkflowExecute(core: unknown): boolean {
     if (!isFunction(current) || patchedFunctions.has(current)) continue;
 
     proto[name] = async function (...args: unknown[]) {
+      const self = this;
       const workflowArg = args[0] as WorkflowMeta | undefined;
       const executionData = args[1] as IExecuteData | undefined;
       const runIndex = args[3] as number | undefined;
@@ -483,6 +484,14 @@ function patchWorkflowExecute(core: unknown): boolean {
       if (preModel?.system) attributes["gen_ai.system"] = preModel.system;
       if (preModel?.model) attributes["gen_ai.request.model"] = preModel.model;
 
+      if (!preModel?.model && spanType === "llm") {
+        const connectedModel = findConnectedModelInfo(workflowArg, nodeName);
+        if (connectedModel?.system && !preModel?.system)
+          attributes["gen_ai.system"] = connectedModel.system;
+        if (connectedModel?.model)
+          attributes["gen_ai.request.model"] = connectedModel.model;
+      }
+
       const spanName = nodeName && nodeName.length > 0 ? nodeName : `n8n.node.execute (${name})`;
       return tracer.startActiveSpan(
         spanName,
@@ -514,6 +523,23 @@ function patchWorkflowExecute(core: unknown): boolean {
                   ).map((item) => item?.json);
                   const s = safeJSON(finalJson);
                   if (s) span.setOutput(s);
+                }
+
+                // Token usage extraction and metrics
+                if (classifySpanType(nodeType, nodeName) === "llm") {
+                  let tokenUsage = extractTokenUsage(outRaw as Array<INodeExecutionData | undefined>);
+                  if (!tokenUsage) {
+                    const connInfo = findConnectedModelInfo(workflowArg, nodeName);
+                    if (connInfo?.connectedNodeName) {
+                      tokenUsage = extractTokenUsageFromSubNode(self, connInfo.connectedNodeName);
+                    }
+                  }
+                  if (tokenUsage) {
+                    span.setMetrics({
+                      promptTokens: tokenUsage.promptTokens,
+                      completionTokens: tokenUsage.completionTokens,
+                    });
+                  }
                 }
 
                 // Post-execution enrichment: map prompt/evaluation info and model from outputs
@@ -552,6 +578,21 @@ function patchWorkflowExecute(core: unknown): boolean {
                         format: p["format"],
                       });
                     }
+                  }
+
+                  // OTel GenAI semantic convention attributes for token usage
+                  if (classifySpanType(nodeType, nodeName) === "llm") {
+                    let tokenUsage = extractTokenUsage(outRaw as Array<INodeExecutionData | undefined>);
+                    if (!tokenUsage) {
+                      const connInfo = findConnectedModelInfo(workflowArg, nodeName);
+                      if (connInfo?.connectedNodeName) {
+                        tokenUsage = extractTokenUsageFromSubNode(self, connInfo.connectedNodeName);
+                      }
+                    }
+                    if (tokenUsage?.promptTokens !== undefined)
+                      extraAttrs["gen_ai.usage.input_tokens"] = tokenUsage.promptTokens;
+                    if (tokenUsage?.completionTokens !== undefined)
+                      extraAttrs["gen_ai.usage.output_tokens"] = tokenUsage.completionTokens;
                   }
 
                   if (Object.keys(extraAttrs).length) {
@@ -708,6 +749,106 @@ function extractAssistantTextFromOutRaw(
   }
 }
 
+type TokenUsage = {
+  promptTokens?: number;
+  completionTokens?: number;
+  totalTokens?: number;
+};
+
+function extractTokenUsage(
+  outRaw: Array<INodeExecutionData | undefined>
+): TokenUsage | undefined {
+  for (const item of outRaw) {
+    const json = item?.json as Record<string, unknown> | undefined;
+    if (!json) continue;
+
+    const flat = flatten(json, { delimiter: "." }) as Record<string, unknown>;
+
+    // LangChain camelCase (Anthropic & OpenAI in n8n), including Responses API estimate variant
+    const lcPrompt = toNum(flat["tokenUsage.promptTokens"])
+      ?? toNum(flat["tokenUsageEstimate.promptTokens"]);
+    const lcCompletion = toNum(flat["tokenUsage.completionTokens"])
+      ?? toNum(flat["tokenUsageEstimate.completionTokens"]);
+    const lcTotal = toNum(flat["tokenUsage.totalTokens"])
+      ?? toNum(flat["tokenUsageEstimate.totalTokens"]);
+    if (lcPrompt !== undefined || lcCompletion !== undefined) {
+      return { promptTokens: lcPrompt, completionTokens: lcCompletion, totalTokens: lcTotal };
+    }
+
+    // OpenAI raw API snake_case
+    const oaiPrompt = toNum(flat["usage.prompt_tokens"]);
+    const oaiCompletion = toNum(flat["usage.completion_tokens"]);
+    const oaiTotal = toNum(flat["usage.total_tokens"]);
+    if (oaiPrompt !== undefined || oaiCompletion !== undefined) {
+      return { promptTokens: oaiPrompt, completionTokens: oaiCompletion, totalTokens: oaiTotal };
+    }
+
+    // Anthropic raw API
+    const anthInput = toNum(flat["usage.input_tokens"]);
+    const anthOutput = toNum(flat["usage.output_tokens"]);
+    if (anthInput !== undefined || anthOutput !== undefined) {
+      return { promptTokens: anthInput, completionTokens: anthOutput };
+    }
+
+    // Nested: llmOutput.tokenUsage.* or response.body.usage.*
+    const nestedPrompt = toNum(flat["llmOutput.tokenUsage.promptTokens"])
+      ?? toNum(flat["response.body.usage.prompt_tokens"]);
+    const nestedCompletion = toNum(flat["llmOutput.tokenUsage.completionTokens"])
+      ?? toNum(flat["response.body.usage.completion_tokens"]);
+    const nestedTotal = toNum(flat["llmOutput.tokenUsage.totalTokens"])
+      ?? toNum(flat["response.body.usage.total_tokens"]);
+    if (nestedPrompt !== undefined || nestedCompletion !== undefined) {
+      return { promptTokens: nestedPrompt, completionTokens: nestedCompletion, totalTokens: nestedTotal };
+    }
+
+    // Google Gemini
+    const gemPrompt = toNum(flat["usageMetadata.promptTokenCount"]);
+    const gemCompletion = toNum(flat["usageMetadata.candidatesTokenCount"]);
+    const gemTotal = toNum(flat["usageMetadata.totalTokenCount"]);
+    if (gemPrompt !== undefined || gemCompletion !== undefined) {
+      return { promptTokens: gemPrompt, completionTokens: gemCompletion, totalTokens: gemTotal };
+    }
+  }
+}
+
+function toNum(v: unknown): number | undefined {
+  if (typeof v === "number" && !Number.isNaN(v)) return v;
+  if (typeof v === "string") {
+    const n = Number(v);
+    if (!Number.isNaN(n)) return n;
+  }
+}
+
+function extractTokenUsageFromSubNode(
+  instance: unknown,
+  connectedNodeName: string
+): TokenUsage | undefined {
+  const self = instance as {
+    runExecutionData?: {
+      resultData?: {
+        runData?: Record<
+          string,
+          Array<{ data?: Record<string, Array<Array<{ json?: unknown }>>> }>
+        >;
+      };
+    };
+  };
+  const runs = self?.runExecutionData?.resultData?.runData?.[connectedNodeName];
+  if (!Array.isArray(runs) || runs.length === 0) return;
+
+  const lastRun = runs[runs.length - 1];
+  if (!lastRun?.data || typeof lastRun.data !== "object") return;
+
+  for (const connType of Object.values(lastRun.data)) {
+    if (!Array.isArray(connType)) continue;
+    for (const outputGroup of connType) {
+      if (!Array.isArray(outputGroup)) continue;
+      const result = extractTokenUsage(outputGroup as Array<INodeExecutionData | undefined>);
+      if (result) return result;
+    }
+  }
+}
+
 // Recursively find chat trigger shape on any object (e.g., on WorkflowExecute instance)
 function extractChatMessagesFromObject(obj: unknown): ChatMessage[] | undefined {
   if (!obj || typeof obj !== "object") return;
@@ -803,6 +944,7 @@ function classifySpanType(
   if (t.includes("langwatchprompt") || n.includes("langwatch_prompt_retrieval"))
     return "prompt";
   if (t.includes("langwatchevaluation")) return "evaluation";
+  if (t.includes(".agent") || t.includes("chainllm")) return "llm";
   if (t.includes("langchain") || t.includes("openai") || n.includes("llm"))
     return "llm";
 
@@ -812,7 +954,9 @@ function classifySpanType(
 function parseModelString(model: unknown): { system?: string; model?: string } {
   if (typeof model !== "string" || !model) return {};
   const [system, rest] = model.split("/", 2);
-  return rest ? { system, model: rest } : { model: system };
+  return rest
+    ? { system, model: normalizeModelName(rest) }
+    : { model: normalizeModelName(system) };
 }
 
 function findModelInInputs(
@@ -834,6 +978,70 @@ function findModelInInputs(
     const parsed = parseModelString(candidate);
     if (parsed.system || parsed.model) return parsed;
   }
+}
+
+function findConnectedModelInfo(
+  workflow: unknown,
+  nodeName: string
+): { system?: string; model?: string; connectedNodeName?: string } | undefined {
+  const wf = workflow as {
+    nodes?: Record<string, { type?: string; parameters?: Record<string, unknown> }>;
+    connectionsBySourceNode?: Record<
+      string,
+      Record<string, Array<Array<{ node: string }>>>
+    >;
+  };
+  if (!wf?.connectionsBySourceNode || !wf?.nodes) return;
+
+  for (const [srcName, connTypes] of Object.entries(wf.connectionsBySourceNode)) {
+    const aiLm = connTypes["ai_languageModel"];
+    if (!Array.isArray(aiLm)) continue;
+    for (const group of aiLm) {
+      if (!Array.isArray(group)) continue;
+      for (const conn of group) {
+        if (conn?.node === nodeName) {
+          const srcNode = wf.nodes[srcName];
+          const modelParam = srcNode?.parameters?.model;
+          const modelValue =
+            typeof modelParam === "object" && modelParam !== null
+              ? (modelParam as Record<string, unknown>)["value"]
+              : modelParam;
+          const system = inferProviderFromType(srcNode?.type);
+          return {
+            system,
+            model: normalizeModelName(typeof modelValue === "string" ? modelValue : undefined),
+            connectedNodeName: srcName,
+          };
+        }
+      }
+    }
+  }
+}
+
+function normalizeModelName(model: string | undefined): string | undefined {
+  if (!model) return;
+
+  // Strip trailing date suffix: -YYYYMMDD
+  let normalized = model.replace(/-\d{8}$/, "");
+
+  // For Anthropic claude-* models, convert trailing major-minor to major.minor
+  // e.g., claude-opus-4-6 -> claude-opus-4.6, claude-sonnet-4-5 -> claude-sonnet-4.5
+  if (/^claude-/.test(normalized)) {
+    normalized = normalized.replace(/-(\d+)-(\d+)$/, "-$1.$2");
+  }
+
+  return normalized;
+}
+
+function inferProviderFromType(nodeType?: string): string | undefined {
+  if (!nodeType) return;
+  const t = nodeType.toLowerCase();
+  if (t.includes("anthropic")) return "anthropic";
+  if (t.includes("openai") || t.includes("azureopenai")) return "openai";
+  if (t.includes("gemini") || t.includes("google")) return "google";
+  if (t.includes("mistral")) return "mistral";
+  if (t.includes("ollama")) return "ollama";
+  if (t.includes("groq")) return "groq";
 }
 
 function extractPromptAttributesFromCompiled(
